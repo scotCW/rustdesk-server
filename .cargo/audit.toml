@@ -1,0 +1,9 @@
+# cargo-audit reads Cargo.lock, which also resolves hbb_common's optional `webrtc` feature and its
+# dev-dependencies. Neither is compiled into hbbs/hbbr (`cargo tree --target all -e normal` lists no
+# crypto-bigint, curve25519-dalek or x25519-dalek), so these findings do not affect the shipped binaries.
+# Revisit when hbb_common moves to webrtc >= 0.15 or the feature is enabled.
+[advisories]
+ignore = [
+    "RUSTSEC-2026-0387", # crypto-bigint 0.5.5: via webrtc -> dtls -> p256/p384 (optional/dev only)
+    "RUSTSEC-2026-0620", # curve25519-dalek 4.1.4 AVX-512 bug: via webrtc -> dtls -> x25519-dalek (optional/dev only)
+]
