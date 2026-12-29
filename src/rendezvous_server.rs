@@ -102,6 +102,8 @@ fn relay_request_for_peer(request: RequestRelay, addr: SocketAddr) -> RequestRel
     }
 }
 
+// The most an IPv4 datagram carries; the UDP socket serves IPv4 peers too.
+const MAX_UDP_PAYLOAD: u64 = 65_507;
 // An online query for about 5000 ids is the largest message a client sends here.
 const DEFAULT_MAX_MESSAGE_KB: usize = 64;
 // A knob that can be turned to unbounded is not a bound.
@@ -192,6 +194,7 @@ impl RendezvousServer {
         rmem: usize,
     ) -> ResultType<()> {
         let (key, sk) = Self::get_server_sk(key)?;
+        init_client_ip_config()?;
         let nat_port = port - 1;
         let ws_port = port + 2;
         let pm = PeerMap::new().await?;
@@ -349,7 +352,7 @@ impl RendezvousServer {
                 }
                 Some(data) = rx.recv() => {
                     match data {
-                        Data::Msg(msg, addr) => { allow_err!(socket.send(msg.as_ref(), addr).await); }
+                        Data::Msg(msg, addr) => { allow_err!(forward_udp(socket, msg.as_ref(), addr).await); }
                         Data::RelayServers0(rs) => { self.parse_relay_servers(&rs); }
                         Data::RelayServers(rs) => { self.relay_servers = Arc::new(rs); }
                     }
@@ -1343,25 +1346,7 @@ impl RendezvousServer {
         if ws {
             use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
             let callback = |req: &Request, response: Response| {
-                let headers = req.headers();
-                // X-Real-IP / X-Forwarded-For are trusted as-is so that the real
-                // client IP is preserved when the WebSocket port runs behind a
-                // reverse proxy (WSS). They are NOT validated: anyone who can reach
-                // this port directly can spoof an arbitrary IP, bypassing IP-based
-                // rate limiting / blocking and corrupting logged IPs. Do not expose
-                // the WebSocket port directly to untrusted networks; only the
-                // reverse proxy, which overwrites these headers, should be able to
-                // connect to it.
-                // https://github.com/rustdesk/rustdesk-server/issues/634
-                let real_ip = headers
-                    .get("X-Real-IP")
-                    .or_else(|| headers.get("X-Forwarded-For"))
-                    .and_then(|header_value| header_value.to_str().ok());
-                if let Some(ip) = real_ip {
-                    if let Ok(ip) = ip.parse() {
-                        addr = SocketAddr::new(ip, addr.port());
-                    }
-                }
+                addr = websocket_client_addr(addr, req.headers());
                 Ok(response)
             };
             let ws_config = tungstenite::protocol::WebSocketConfig::default()
@@ -1619,6 +1604,18 @@ async fn create_udp_listener(
     Ok(s)
 }
 
+async fn forward_udp(
+    socket: &mut FramedSocket,
+    msg: &RendezvousMessage,
+    addr: SocketAddr,
+) -> ResultType<()> {
+    if msg.compute_size() > MAX_UDP_PAYLOAD {
+        log::debug!("dropped a forward too large for a datagram, to {addr:?}");
+        return Ok(());
+    }
+    socket.send(msg, addr).await
+}
+
 #[inline]
 async fn create_tcp_listener(bind_addr: Option<IpAddr>, port: i32) -> ResultType<TcpListener> {
     let s = listen_tcp(bind_addr, port as _).await?;
@@ -1630,6 +1627,35 @@ async fn create_tcp_listener(bind_addr: Option<IpAddr>, port: i32) -> ResultType
 mod tests {
     use super::*;
     use sodiumoxide::crypto::secretbox;
+
+    #[hbb_common::tokio::test]
+    async fn forward_udp_skips_a_message_larger_than_a_datagram() {
+        let mut socket = FramedSocket::new("127.0.0.1:0").await.unwrap();
+        let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = peer.local_addr().unwrap();
+        let punch_hole = |len: usize| {
+            let mut msg = RendezvousMessage::new();
+            msg.set_punch_hole(PunchHole {
+                socket_addr: vec![0; len].into(),
+                ..Default::default()
+            });
+            msg
+        };
+        assert!(forward_udp(&mut socket, &punch_hole(70_000), addr)
+            .await
+            .is_ok());
+        let small = punch_hole(16);
+        forward_udp(&mut socket, &small, addr).await.unwrap();
+        let mut buf = [0; 1024];
+        let n = tokio::time::timeout(Duration::from_secs(1), peer.recv(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            RendezvousMessage::parse_from_bytes(&buf[..n]).unwrap(),
+            small
+        );
+    }
 
     #[test]
     fn max_message_kb_falls_back_to_default_and_is_capped() {
